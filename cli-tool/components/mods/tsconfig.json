@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": [
+      "es2023"
+    ],
+    "types": [],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": false,
+    "noUncheckedIndexedAccess": false,
+    "noEmit": false,
+    "skipLibCheck": true,
+    "jsx": "react",
+    "jsxFactory": "h",
+    "jsxFragmentFactory": "Fragment",
+    "allowImportingTsExtensions": true
+  },
+  "include": [
+    "types",
+    "*/*/hooks",
+    "*/*/types"
+  ]
+}
