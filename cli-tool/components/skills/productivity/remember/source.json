@@ -1,0 +1,12 @@
+{
+  "repo": "rohitg00/agentmemory",
+  "path": "plugin/skills/remember",
+  "commit": "43a6748da1d8237b271fe6263e18e6311bc77198",
+  "license": "Apache-2.0",
+  "author": "Rohit Ghumare",
+  "include": [
+    "SKILL.md",
+    "EXAMPLES.md",
+    "TROUBLESHOOTING.md"
+  ]
+}

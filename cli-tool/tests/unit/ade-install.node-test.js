@@ -1,0 +1,145 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const ade = require('../../src/ade-install');
+
+const COMPONENTS = path.join(__dirname, '..', '..', 'components', 'ade');
+
+function pluginFiles(rel) {
+  const dir = path.join(COMPONENTS, rel);
+  const files = {};
+  for (const name of fs.readdirSync(dir)) files[name] = fs.readFileSync(path.join(dir, name), 'utf8');
+  return files;
+}
+
+function tempConfig(initText) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ade-test-'));
+  fs.mkdirSync(path.join(root, 'rex'));
+  if (initText !== undefined) fs.writeFileSync(path.join(root, 'rex', 'init.lua'), initText);
+  return { root, env: { XDG_CONFIG_HOME: root } };
+}
+
+test('parseRef accepts <ade>/<name> for known ADEs only', () => {
+  assert.deepEqual(ade.parseRef('rex/agent-board'), { ade: 'rex', name: 'agent-board' });
+  assert.equal(ade.parseRef('agent-board'), null);
+  assert.equal(ade.parseRef('zed/agent-board'), null);
+  assert.equal(ade.parseRef('rex/../evil'), null);
+  assert.equal(ade.parseRef('rex/Agent_Board'), null);
+});
+
+test('rexConfigDir follows REX_CONFIG, XDG_CONFIG_HOME, AppData and ~/.config', () => {
+  assert.equal(ade.rexConfigDir({ REX_CONFIG: '/x/y/init.lua' }, 'linux', '/h'), '/x/y');
+  assert.equal(ade.rexConfigDir({ XDG_CONFIG_HOME: '/xdg' }, 'darwin', '/h'), path.join('/xdg', 'rex'));
+  assert.equal(ade.rexConfigDir({}, 'darwin', '/h'), path.join('/h', '.config', 'rex'));
+  assert.equal(ade.rexConfigDir({ APPDATA: 'C:\\A' }, 'win32', 'C:\\h'), path.join('C:\\A', 'rex'));
+});
+
+test('the plugin line is guarded and added once', () => {
+  assert.equal(ade.pluginLine('agent-board', 'agent-board'),
+    'if rex.plugin then rex.plugin { name = "agent-board", module = "agent-board" } end');
+  const once = ade.withPluginLine('-- mine\n', 'agent-board', 'agent-board');
+  assert.match(once, /^-- mine\n\n-- Installed by claude-code-templates/);
+  assert.equal(ade.withPluginLine(once, 'agent-board', 'agent-board'), null);
+  assert.equal(ade.withPluginLine('rex.plugin{name="agent-board",module="x"}', 'agent-board', 'agent-board'), null);
+  assert.notEqual(ade.withPluginLine(once, 'command-center', 'command-center'), null);
+  // Hand-edited lines: settings first, nested tables, several lines.
+  assert.equal(ade.withPluginLine('rex.plugin {\n  settings = { repos = { "a/b" } },\n  name = "agent-board",\n}', 'agent-board', 'agent-board'), null);
+  assert.notEqual(ade.withPluginLine('rex.plugin { name = "other" }\nrex.plugin { module = "x" } -- name = "agent-board"', 'command-center', 'command-center'), null);
+  assert.notEqual(ade.withPluginLine('rex.plugin { name = "x" }\nrex.plugin { settings = { a = 1 }, name = "agent-board" }', 'command-center', 'command-center'), null);
+});
+
+test('settings become a Lua table literal and drop what is not plain data', () => {
+  assert.equal(ade.pluginLine('x-y', 'x-y', {}), 'if rex.plugin then rex.plugin { name = "x-y", module = "x-y" } end');
+  assert.equal(ade.luaTable({ a: 1, b: 'q"\\\n', c: [true, 'r'], d: { e: 2 } }),
+    '{ a = 1, b = "q\\"\\\\\\n", c = { true, "r" }, d = { e = 2 } }');
+  assert.equal(ade.luaTable({ 'bad-key': 1, end: 2 }), '{ ["bad-key"] = 1, ["end"] = 2 }');
+  assert.equal(ade.luaTable({ f: () => 1, n: NaN, u: undefined, z: null }), '');
+  assert.equal(ade.luaTable(['a']), '');
+  assert.equal(ade.luaTable({ a: {}, b: [{}], c: { z: null } }), '{ a = {}, b = { {} }, c = {} }');
+  assert.equal(ade.luaTable({ s: 'a\u0000' + '1' }), '{ s = "a\\0001" }');
+  // A settings value can never close the table or the line early.
+  const line = ade.pluginLine('x', 'x', { s: '} end os.exit() --' });
+  assert.ok(line.endsWith('settings = { s = "} end os.exit() --" } } end'));
+});
+
+test('checkManifest refuses a folder that is not the plugin it claims to be', () => {
+  const ref = ade.parseRef('rex/agent-board');
+  assert.match(ade.checkManifest({}, ref).error, /plugin.json missing/);
+  assert.match(ade.checkManifest({ 'plugin.json': '{' }, ref).error, /plugin.json/);
+  assert.match(ade.checkManifest({ 'plugin.json': '{"name":"other"}', 'init.lua': '' }, ref).error, /differs/);
+  assert.match(ade.checkManifest({ 'plugin.json': '{"name":"agent-board"}' }, ref).error, /init.lua missing/);
+  assert.match(ade.checkManifest({ 'plugin.json': '{"name":"agent-board","module":"../x"}', 'init.lua': '' }, ref).error, /module/);
+});
+
+for (const name of fs.readdirSync(path.join(COMPONENTS, 'rex'))) {
+  test(`catalog plugin rex/${name} has a valid manifest and its block type`, () => {
+    const files = pluginFiles(`rex/${name}`);
+    const { manifest, error } = ade.checkManifest(files, ade.parseRef(`rex/${name}`));
+    assert.equal(error, undefined);
+    assert.equal(manifest.ade, 'rex');
+    assert.ok(Array.isArray(manifest.blockTypes) && manifest.blockTypes.length > 0);
+    for (const type of manifest.blockTypes) {
+      // Rex needs a creator with at least two labels plus a flavor.
+      assert.match(type, /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+){2,}$/);
+      assert.ok(files['init.lua'].includes(`name = "${type}"`), `init.lua declares ${type}`);
+    }
+    for (const method of manifest.methods || []) {
+      assert.match(files['init.lua'], new RegExp(`\\n  ${method} = \\{\\n    description = "`), `init.lua defines method ${method}`);
+    }
+    if (manifest.settings) assert.ok(ade.luaTable(manifest.settings).startsWith('{ '), 'settings are plain data');
+    assert.ok(files['README.md'].includes(ade.pluginLine(name, manifest.module, manifest.settings)), 'README shows the line --ade writes');
+    const declared = [...files['init.lua'].matchAll(/\n  (\w+) = \{\n    description = "/g)].map(x => x[1]);
+    assert.deepEqual(declared.sort(), [...(manifest.methods || [])].sort(), 'plugin.json lists every method');
+  });
+}
+
+test('installAdePlugin writes the folder and the init.lua line, keeping the user config', async () => {
+  const { root, env } = tempConfig('-- my config\nrex.bind("cmd+k", "clear")\n');
+  const ref = ade.parseRef('rex/agent-board');
+  const res = await ade.installAdePlugin(ref, pluginFiles('rex/agent-board'), { env, rex: null });
+  assert.equal(res.pluginDir, path.join(root, 'rex', 'agent-board'));
+  assert.ok(fs.existsSync(path.join(root, 'rex', 'agent-board', 'init.lua')));
+  const init = fs.readFileSync(path.join(root, 'rex', 'init.lua'), 'utf8');
+  assert.ok(init.startsWith('-- my config\nrex.bind("cmd+k", "clear")\n'));
+  assert.ok(init.includes(ade.pluginLine('agent-board', 'agent-board', { refreshSeconds: 2 })));
+  assert.ok(init.includes('settings = { refreshSeconds = 2 }'));
+  assert.equal(res.reload, 'skipped');
+  assert.ok(res.notes.some(n => n.includes('rex block new com.aitmpl.agent-board.board')));
+
+  const again = await ade.installAdePlugin(ref, pluginFiles('rex/agent-board'), { env, rex: null });
+  assert.equal(again.initChanged, false);
+  assert.equal(fs.readFileSync(path.join(root, 'rex', 'init.lua'), 'utf8'), init);
+});
+
+test('installAdePlugin creates init.lua when there is none', async () => {
+  const { root, env } = tempConfig();
+  await ade.installAdePlugin(ade.parseRef('rex/command-center'), pluginFiles('rex/command-center'), { env, rex: null });
+  const init = fs.readFileSync(path.join(root, 'rex', 'init.lua'), 'utf8');
+  assert.ok(init.includes(ade.pluginLine('command-center', 'command-center')));
+});
+
+test('installAdePlugin writes nothing for a Rex server older than minServer', async () => {
+  const { root, env } = tempConfig('-- mine\n');
+  await assert.rejects(
+    ade.installAdePlugin(ade.parseRef('rex/agent-board'), pluginFiles('rex/agent-board'), { env, rex: { bin: 'rex', version: [1, 0, 1] } }),
+    err => err.code === 'ade_too_old',
+  );
+  assert.equal(fs.existsSync(path.join(root, 'rex', 'agent-board')), false);
+  assert.equal(fs.readFileSync(path.join(root, 'rex', 'init.lua'), 'utf8'), '-- mine\n');
+});
+
+test('installAdePlugin refuses a file path that leaves the plugin folder', async () => {
+  const { env } = tempConfig('');
+  const files = { ...pluginFiles('rex/agent-board'), '../escape.lua': 'x' };
+  await assert.rejects(ade.installAdePlugin(ade.parseRef('rex/agent-board'), files, { env, rex: null }), /outside the plugin directory/);
+});
+
+test('parseRexVersion reads preview versions', () => {
+  assert.deepEqual(ade.parseRexVersion('rex 1.1.0-preview.2 (api 64)'), [1, 1, 0]);
+  assert.equal(ade.isOlder([1, 0, 9], [1, 1, 0]), true);
+  assert.equal(ade.isOlder([1, 1, 0], [1, 1, 0]), false);
+});
